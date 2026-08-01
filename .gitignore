@@ -1,0 +1,17 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+data/jobs/*
+!data/jobs/.gitkeep
+data/cookies/*
+!data/cookies/.gitkeep
+cookies-backup.tar.gz
+
+# Local AI/Claude instructions; keep project uploads clean.
+.claude/

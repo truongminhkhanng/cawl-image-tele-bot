@@ -1,0 +1,16 @@
+.git
+.github
+.agents
+.codex
+.env
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.coverage
+htmlcov
+data/jobs/*
+data/cookies/*
+huong-dan.md
