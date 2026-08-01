@@ -21,10 +21,11 @@ async def test_file_deleted_only_after_success(settings, tmp_path: Path) -> None
     bot = AsyncMock()
     bot.send_photo.side_effect = send_photo
     sender = TelegramSender(bot, settings)
-    stats = JobStats()
+    stats = JobStats(temporary_bytes=len(b"image"))
     delivered: set[str] = set()
     await sender._handle_item(123, MediaItem(media, 1, "image.jpg"), stats, delivered)
     assert observed == [True]
     assert stats.sent == 1
     assert delivered == {"image.jpg"}
+    assert stats.temporary_bytes == 0
     assert not media.exists()

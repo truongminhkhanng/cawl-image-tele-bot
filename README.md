@@ -9,7 +9,7 @@ Bot Telegram cá nhân chạy bằng Docker, dùng `gallery-dl` để tải medi
 - `gallery-dl` chạy bằng `asyncio.create_subprocess_exec`, không qua shell. Stdout chỉ dùng sự kiện `--Print after:__GDL_FILE__{_path}`; stderr được đọc đồng thời để tránh deadlock.
 - Một sender worker lấy file từ `asyncio.Queue` bounded, retry upload tối đa ba lần và xóa file sau thành công hoặc sau khi hết retry.
 - Một job lỗi được thử lại tối đa ba lần sau lượt đầu, mặc định cách 15 giây. Queue được drain và thư mục lượt cũ được xóa trước mỗi retry; file Telegram đã xác nhận thành công được dedupe để không gửi trùng.
-- Mỗi user chỉ có một job; semaphore giới hạn tổng số gallery-dl process.
+- Mỗi user có một job đang chạy và hàng đợi FIFO giới hạn; semaphore giới hạn tổng số gallery-dl process.
 - URL được chặn SSRF trước và sau DNS resolution. Path output được resolve và bắt buộc nằm trong job directory.
 - Cookie Netscape được kiểm tra, ghi atomic và đặt permission `0600` tại `data/cookies/<user_id>/`.
 
@@ -64,11 +64,14 @@ Compose không publish port, bật `no-new-privileges`, root filesystem read-onl
 - Gửi một URL HTTP/HTTPS trong mỗi tin nhắn. URL bài đăng được chuyển nguyên vẹn cho gallery-dl nên không tự đổi thành URL profile.
 - `/status`: số file tải/gửi/lỗi, queue và dung lượng tạm.
 - `/cancel`: terminate gallery-dl, kill sau tối đa 5 giây nếu cần, dừng sender và xóa job.
+- `/queue`: xem URL đang chạy và các URL đang chờ.
+- `/clearqueue`: xóa toàn bộ URL đang chờ, không ảnh hưởng job hiện tại.
 - `/cookies`: chỉ xem nền tảng, kích thước và thời gian cập nhật; không xem nội dung.
 - `/deletecookie instagram|facebook|twitter`: xóa cookie tương ứng.
 - `/cleanup`: dọn job cũ/bỏ dở của chính user, không đụng cookie hoặc job đang chạy.
 
 User ngoài `ALLOWED_USER_IDS` không thể chạy job hoặc upload cookie.
+Hàng đợi được giữ trong RAM và sẽ được xóa khi container restart; URL được kiểm tra an toàn lại ngay trước khi bắt đầu tải.
 
 ## Cookie Netscape
 
@@ -100,13 +103,16 @@ Lưu backup ở nơi mã hóa an toàn và xóa khi không còn cần.
 Các biến đầy đủ nằm trong `.env.example`:
 
 - `DOWNLOAD_SLEEP_RANGE=2-4`: gallery-dl nghỉ ngẫu nhiên 2–4 giây giữa lượt tải.
+- `GALLERY_DL_RETRIES=4`: số retry nội bộ của gallery-dl; cho phép `0–20`.
 - `MAX_CONCURRENT_JOBS=1`, `MAX_QUEUE_SIZE=10`: giới hạn process và backpressure.
+- `MAX_QUEUED_JOBS_PER_USER=10`: số URL được chờ tối đa cho mỗi user.
 - `MAX_JOB_RETRIES=3`, `JOB_RETRY_DELAY_SECONDS=15`: số lượt thử lại sau lượt đầu và thời gian chờ giữa các lượt. Retry được giới hạn tối đa 10 để tránh cấu hình nhầm làm job chạy mất kiểm soát.
 - `MAX_JOB_FILES`, `MAX_JOB_TOTAL_GB`, `MIN_FREE_DISK_GB`: bảo vệ ổ đĩa.
 - `STALE_JOB_HOURS=6`: xóa job cũ khi startup.
 - `SEND_IMAGES_AS_DOCUMENT=true`: giữ nguyên ảnh dưới dạng document.
 - `MAX_TELEGRAM_UPLOAD_MB=49`: ngưỡng an toàn khi dùng Bot API cloud.
 - `PROGRESS_UPDATE_SECONDS=10`: chu kỳ edit trạng thái, tránh flood.
+- `BOT_CPU_LIMIT=1.0`, `BOT_MEMORY_LIMIT=1g`: giới hạn tài nguyên container; điều chỉnh theo VPS và kích thước video.
 - `GALLERY_DL_REF=master`: ref gallery-dl dùng lúc build; nên đổi thành tag/commit đã kiểm thử.
 
 Khi dùng `compose.yaml` đi kèm, giữ `DATA_DIR=/data` vì named volume được mount tại đường dẫn này.
@@ -150,7 +156,7 @@ Dockerfile fetch ref với depth 1 rồi cài gallery-dl từ source. Nên kiể
 Test hoàn toàn dùng mock/local filesystem, không truy cập Instagram, Facebook hay X:
 
 ```bash
-docker compose run --rm --entrypoint pytest bot -q
+docker compose --profile test run --rm --build test
 ```
 
 Khi phát triển ngoài Docker:
@@ -158,7 +164,7 @@ Khi phát triển ngoài Docker:
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 pytest -q
 ```
 
@@ -192,7 +198,7 @@ Docker json-file log được xoay vòng ở 10 MB, giữ ba file. Healthcheck x
 3. Gửi URL một bài nhiều ảnh; file đầu đến Telegram trong khi gallery-dl vẫn tải file sau.
 4. Theo dõi `docker compose exec bot find /data/jobs -type f`: file biến mất sau upload và cả job directory biến mất khi hoàn tất.
 5. Cookie vẫn còn sau job hoàn tất, lỗi hoặc `/cancel`.
-6. Gửi URL mới khi job chạy: bot yêu cầu chờ hoặc `/cancel`.
+6. Gửi URL mới khi job chạy: URL được xếp hàng; `/queue` hiển thị đúng thứ tự và tự chạy URL tiếp theo.
 7. Chạy `/cancel`: subprocess dừng, status báo hủy và thư mục tạm biến mất.
 8. Giả lập lỗi mạng: xác nhận bot báo lần thử, đợi 15 giây, không gửi trùng file đã thành công và dọn thư mục giữa các lượt.
 9. Thử URL localhost/private IP và xác nhận bị từ chối trước khi gallery-dl chạy.

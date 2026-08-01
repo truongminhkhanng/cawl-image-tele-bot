@@ -46,6 +46,7 @@ class TelegramSender:
         delivered_keys: set[str] | None = None,
     ) -> None:
         path = item.path
+        size = 0
         try:
             try:
                 size = path.stat().st_size
@@ -86,6 +87,7 @@ class TelegramSender:
             # Deletion happens only after success, oversize rejection, or exhausted retries.
             try:
                 path.unlink(missing_ok=True)
+                stats.temporary_bytes = max(0, stats.temporary_bytes - size)
             except OSError as exc:
                 LOGGER.warning("Không thể xóa file đã xử lý %s: %s", path.name, exc)
 

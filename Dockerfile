@@ -10,8 +10,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
-COPY requirements.txt ./
-RUN pip wheel --wheel-dir /wheels -r requirements.txt
+COPY requirements.txt requirements-dev.txt ./
+RUN pip wheel --wheel-dir /wheels -r requirements-dev.txt
 
 RUN git clone --depth 1 https://github.com/mikf/gallery-dl.git /opt/gallery-dl \
     && cd /opt/gallery-dl \
@@ -21,7 +21,7 @@ RUN git clone --depth 1 https://github.com/mikf/gallery-dl.git /opt/gallery-dl \
     && pip wheel --wheel-dir /wheels /opt/gallery-dl
 
 
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -41,13 +41,31 @@ RUN pip install --no-index --find-links=/wheels -r /tmp/requirements.txt gallery
     && rm -rf /wheels /tmp/requirements.txt
 
 WORKDIR /app
+RUN mkdir -p /data/jobs /data/cookies \
+    && chown -R app:app /data \
+    && chmod 0700 /data/jobs /data/cookies
+
+
+FROM base AS test
+
+USER root
+COPY --from=builder /wheels /wheels
+COPY requirements-dev.txt /tmp/requirements-dev.txt
+RUN pip install --no-index --find-links=/wheels -r /tmp/requirements-dev.txt \
+    && rm -rf /wheels /tmp/requirements-dev.txt
+
 COPY --chown=app:app app ./app
 COPY --chown=app:app tests ./tests
 COPY --chown=app:app gallery-dl.conf ./gallery-dl.conf
 
-RUN mkdir -p /data/jobs /data/cookies \
-    && chown -R app:app /data \
-    && chmod 0700 /data/jobs /data/cookies
+USER app
+ENTRYPOINT ["pytest"]
+
+
+FROM base AS runtime
+
+COPY --chown=app:app app ./app
+COPY --chown=app:app gallery-dl.conf ./gallery-dl.conf
 
 USER app
 

@@ -91,8 +91,10 @@ class Settings:
     allowed_user_ids: frozenset[int]
     data_dir: Path
     download_sleep_range: str
+    gallery_dl_retries: int
     max_concurrent_jobs: int
     max_queue_size: int
+    max_queued_jobs_per_user: int
     max_job_retries: int
     job_retry_delay_seconds: float
     cookie_max_size_bytes: int
@@ -125,6 +127,9 @@ class Settings:
         max_job_retries = _nonnegative_int("MAX_JOB_RETRIES", 3)
         if max_job_retries > 10:
             raise ConfigError("MAX_JOB_RETRIES không được lớn hơn 10 để tránh job chạy mất kiểm soát.")
+        gallery_dl_retries = _nonnegative_int("GALLERY_DL_RETRIES", 4)
+        if gallery_dl_retries > 20:
+            raise ConfigError("GALLERY_DL_RETRIES không được lớn hơn 20.")
         api_base = os.getenv("TELEGRAM_API_BASE_URL", "https://api.telegram.org").strip().rstrip("/")
         if not api_base.startswith(("http://", "https://")):
             raise ConfigError("TELEGRAM_API_BASE_URL phải là URL HTTP hoặc HTTPS.")
@@ -137,8 +142,10 @@ class Settings:
             allowed_user_ids=_allowed_users(),
             data_dir=Path(os.getenv("DATA_DIR", "/data")).expanduser().resolve(),
             download_sleep_range=_sleep_range(),
+            gallery_dl_retries=gallery_dl_retries,
             max_concurrent_jobs=_positive_int("MAX_CONCURRENT_JOBS", 1),
             max_queue_size=_positive_int("MAX_QUEUE_SIZE", 10),
+            max_queued_jobs_per_user=_positive_int("MAX_QUEUED_JOBS_PER_USER", 10),
             max_job_retries=max_job_retries,
             job_retry_delay_seconds=_positive_float("JOB_RETRY_DELAY_SECONDS", 15),
             cookie_max_size_bytes=int(_positive_float("COOKIE_MAX_SIZE_MB", 2) * 1024 * 1024),

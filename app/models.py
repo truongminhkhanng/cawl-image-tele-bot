@@ -40,6 +40,7 @@ class JobStats:
     sent: int = 0
     failed: int = 0
     downloaded_bytes: int = 0
+    temporary_bytes: int = 0
     duplicate_skipped: int = 0
     started_at: float = field(default_factory=time.monotonic)
 
@@ -81,6 +82,7 @@ class JobRuntime:
     stats: JobStats = field(default_factory=JobStats)
     state: JobState = JobState.QUEUED
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    ready_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
     process: asyncio.subprocess.Process | None = None
     queue: asyncio.Queue[MediaItem | None] | None = None

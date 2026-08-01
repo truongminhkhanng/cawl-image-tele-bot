@@ -18,6 +18,8 @@ services:
     cap_drop:
       - ALL
     pids_limit: 128
+    cpus: "${BOT_CPU_LIMIT:-1.0}"
+    mem_limit: "${BOT_MEMORY_LIMIT:-1g}"
     stop_grace_period: 20s
     healthcheck:
       test: ["CMD", "python", "-m", "app.healthcheck"]
@@ -30,6 +32,15 @@ services:
       options:
         max-size: 10m
         max-file: "3"
+
+  test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+      args:
+        GALLERY_DL_REF: ${GALLERY_DL_REF:-master}
+    command: ["-q"]
 
 volumes:
   bot-data:

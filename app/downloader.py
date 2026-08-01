@@ -23,6 +23,8 @@ from app.security import UnsafeUrlError, redact_text, redact_url, validate_publi
 LOGGER = logging.getLogger(__name__)
 FILE_EVENT_PREFIX = "__GDL_FILE__"
 DIRECT_NAME_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
+STORAGE_SCAN_INTERVAL_SECONDS = 2.0
+STORAGE_MONITOR_TICK_SECONDS = 0.5
 
 
 class DownloadLimitError(RuntimeError):
@@ -80,7 +82,7 @@ class GalleryDownloader:
             "--sleep",
             self.settings.download_sleep_range,
             "--retries",
-            "4",
+            str(self.settings.gallery_dl_retries),
             "--http-timeout",
             "30",
             "--restrict-filenames",
@@ -166,23 +168,40 @@ class GalleryDownloader:
                     del stderr_buffer[:-65536]
 
         async def monitor() -> None:
+            next_storage_scan = 0.0
             while process.returncode is None:
                 if runtime.cancel_event.is_set():
                     await terminate_process(process)
                     return
-                file_count, total_size = await asyncio.to_thread(directory_usage, runtime.job_dir)
                 free_bytes = await asyncio.to_thread(lambda: shutil.disk_usage(runtime.job_dir).free)
-                if file_count > self.settings.max_job_files:
-                    limit_error.append("Job vượt quá số file cho phép.")
-                elif total_size > self.settings.max_job_total_bytes:
-                    limit_error.append("Job vượt quá tổng dung lượng cho phép.")
-                elif free_bytes < self.settings.min_free_disk_bytes:
+                if free_bytes < self.settings.min_free_disk_bytes:
                     limit_error.append("VPS không còn đủ dung lượng trống an toàn.")
+                now = asyncio.get_running_loop().time()
+                if not limit_error and now >= next_storage_scan:
+                    file_count, total_size = await asyncio.to_thread(
+                        directory_usage,
+                        runtime.job_dir,
+                    )
+                    runtime.stats.temporary_bytes = total_size
+                    next_storage_scan = (
+                        asyncio.get_running_loop().time()
+                        + STORAGE_SCAN_INTERVAL_SECONDS
+                    )
+                    if file_count > self.settings.max_job_files:
+                        limit_error.append("Job vượt quá số file cho phép.")
+                    elif total_size > self.settings.max_job_total_bytes:
+                        limit_error.append("Job vượt quá tổng dung lượng cho phép.")
                 if limit_error:
                     runtime.cancel_event.set()
                     await terminate_process(process)
                     return
-                await asyncio.sleep(0.5)
+                try:
+                    await asyncio.wait_for(
+                        runtime.cancel_event.wait(),
+                        timeout=STORAGE_MONITOR_TICK_SECONDS,
+                    )
+                except TimeoutError:
+                    continue
 
         stdout_task = asyncio.create_task(read_stdout(), name=f"stdout-{runtime.job_id}")
         stderr_task = asyncio.create_task(read_stderr(), name=f"stderr-{runtime.job_id}")
@@ -290,14 +309,17 @@ class DirectMediaDownloader:
                         finally:
                             part_path.unlink(missing_ok=True)
                         validated = validate_downloaded_file(final_path, runtime.job_dir)
-                        size = await wait_for_stable_file(validated)
                         identity = validated.resolve().relative_to(runtime.job_dir.resolve()).as_posix()
                         if identity in runtime.delivered_keys:
                             runtime.stats.duplicate_skipped += 1
                             validated.unlink(missing_ok=True)
                             return DownloadResult(0, "")
                         runtime.stats.downloaded += 1
-                        runtime.stats.downloaded_bytes += size
+                        # The stream is closed and the .part file has already
+                        # been atomically renamed, so another stability poll
+                        # would only delay enqueueing the completed file.
+                        runtime.stats.downloaded_bytes += total
+                        runtime.stats.temporary_bytes += total
                         sequence = runtime.media_sequences.setdefault(
                             identity,
                             len(runtime.media_sequences) + 1,

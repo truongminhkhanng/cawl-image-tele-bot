@@ -7,10 +7,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import app.jobs as jobs_module
 from app.cookies import CookieStore
 from app.downloader import terminate_process
-from app.jobs import JobManager, should_retry
+from app.jobs import JobManager, JobQueueFullError, should_retry
 from app.models import DownloadResult, JobState
+from app.security import UnsafeUrlError
 
 
 class FakeProcess:
@@ -152,3 +154,160 @@ async def test_retry_wait_releases_global_download_slot(settings) -> None:
     await second.task
     assert first.task is not None
     await first.task
+
+
+@pytest.mark.asyncio
+async def test_same_user_jobs_run_in_fifo_order(settings) -> None:
+    bot = AsyncMock()
+    store = CookieStore(settings.cookies_dir, settings.cookie_max_size_bytes)
+    manager = JobManager(bot, settings, store)
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    started: list[str] = []
+
+    async def controlled_download(runtime, _cookie_path) -> DownloadResult:
+        started.append(runtime.url)
+        if runtime.url.endswith("first.jpg"):
+            first_started.set()
+            await release_first.wait()
+        return DownloadResult(0, "")
+
+    manager._gallery.run = controlled_download  # type: ignore[method-assign]
+    first = await manager.start(123, 123, "https://8.8.8.8/first.jpg", 1)
+    await asyncio.wait_for(first_started.wait(), timeout=1)
+    second = await manager.start(123, 123, "https://8.8.8.8/second.jpg", 2)
+
+    assert second.task is None
+    assert "1/2" in await manager.queue_text(123)
+
+    release_first.set()
+    assert first.task is not None
+    await first.task
+    while second.task is None:
+        await asyncio.sleep(0)
+    await second.task
+
+    assert started == [first.url, second.url]
+    assert await manager.queue_text(123) == "ℹ️ Hàng đợi của bạn đang trống."
+
+
+@pytest.mark.asyncio
+async def test_deferred_job_waits_until_status_actions_are_ready(settings) -> None:
+    bot = AsyncMock()
+    store = CookieStore(settings.cookies_dir, settings.cookie_max_size_bytes)
+    manager = JobManager(bot, settings, store)
+    downloader_started = asyncio.Event()
+
+    async def controlled_download(_runtime, _cookie_path) -> DownloadResult:
+        downloader_started.set()
+        return DownloadResult(0, "")
+
+    manager._gallery.run = controlled_download  # type: ignore[method-assign]
+    runtime = await manager.start(
+        123,
+        123,
+        "https://8.8.8.8/image.jpg",
+        1,
+        defer_start=True,
+    )
+    await asyncio.sleep(0)
+
+    assert not downloader_started.is_set()
+
+    runtime.ready_event.set()
+    assert runtime.task is not None
+    await runtime.task
+    assert downloader_started.is_set()
+
+
+@pytest.mark.asyncio
+async def test_per_user_queue_is_bounded(settings) -> None:
+    limited = replace(settings, max_queued_jobs_per_user=1)
+    bot = AsyncMock()
+    store = CookieStore(settings.cookies_dir, settings.cookie_max_size_bytes)
+    manager = JobManager(bot, limited, store)
+    active_started = asyncio.Event()
+
+    async def blocked_download(runtime, _cookie_path) -> DownloadResult:
+        active_started.set()
+        await runtime.cancel_event.wait()
+        return DownloadResult(1, "cancelled")
+
+    manager._gallery.run = blocked_download  # type: ignore[method-assign]
+    active = await manager.start(123, 123, "https://8.8.8.8/active.jpg", 1)
+    await asyncio.wait_for(active_started.wait(), timeout=1)
+    await manager.start(123, 123, "https://8.8.8.8/queued.jpg", 2)
+
+    with pytest.raises(JobQueueFullError):
+        await manager.start(123, 123, "https://8.8.8.8/rejected.jpg", 3)
+
+    await manager.clear_queue(123)
+    assert await manager.cancel(123)
+
+
+@pytest.mark.asyncio
+async def test_inline_cancel_removes_only_selected_queued_job(settings) -> None:
+    bot = AsyncMock()
+    store = CookieStore(settings.cookies_dir, settings.cookie_max_size_bytes)
+    manager = JobManager(bot, settings, store)
+    active_started = asyncio.Event()
+
+    async def blocked_download(runtime, _cookie_path) -> DownloadResult:
+        active_started.set()
+        await runtime.cancel_event.wait()
+        return DownloadResult(1, "cancelled")
+
+    manager._gallery.run = blocked_download  # type: ignore[method-assign]
+    await manager.start(123, 123, "https://8.8.8.8/active.jpg", 1)
+    await asyncio.wait_for(active_started.wait(), timeout=1)
+    first = await manager.start(123, 123, "https://8.8.8.8/first.jpg", 2)
+    second = await manager.start(123, 123, "https://8.8.8.8/second.jpg", 3)
+
+    assert await manager.cancel_job(123, first.job_id) == "queued"
+    queue_text = await manager.queue_text(123)
+    assert "1/2" in queue_text
+    assert await manager.cancel_job(123, first.job_id) is None
+    assert await manager.cancel_job(123, second.job_id) == "queued"
+    assert await manager.cancel(123)
+
+
+@pytest.mark.asyncio
+async def test_status_uses_cached_temporary_size(settings) -> None:
+    bot = AsyncMock()
+    store = CookieStore(settings.cookies_dir, settings.cookie_max_size_bytes)
+    manager = JobManager(bot, settings, store)
+    active_started = asyncio.Event()
+
+    async def blocked_download(runtime, _cookie_path) -> DownloadResult:
+        runtime.stats.temporary_bytes = 3 * 1024 * 1024
+        active_started.set()
+        await runtime.cancel_event.wait()
+        return DownloadResult(1, "cancelled")
+
+    manager._gallery.run = blocked_download  # type: ignore[method-assign]
+    await manager.start(123, 123, "https://8.8.8.8/active.jpg", 1)
+    await asyncio.wait_for(active_started.wait(), timeout=1)
+
+    assert "Dung lượng tạm: 3.0 MB" in await manager.status_text(123)
+    assert await manager.cancel(123)
+
+
+@pytest.mark.asyncio
+async def test_job_revalidates_url_immediately_before_download(
+    settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot = AsyncMock()
+    store = CookieStore(settings.cookies_dir, settings.cookie_max_size_bytes)
+    manager = JobManager(bot, settings, store)
+    manager._gallery.run = AsyncMock(return_value=DownloadResult(0, ""))  # type: ignore[method-assign]
+    validate = AsyncMock(side_effect=UnsafeUrlError("DNS changed"))
+    monkeypatch.setattr(jobs_module, "validate_public_url", validate)
+
+    runtime = await manager.start(123, 123, "https://8.8.8.8/image.jpg", 1)
+    assert runtime.task is not None
+    await runtime.task
+
+    validate.assert_awaited_once_with(runtime.url)
+    manager._gallery.run.assert_not_awaited()  # type: ignore[attr-defined]
+    assert runtime.state == JobState.FAILED

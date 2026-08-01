@@ -10,11 +10,15 @@ from typing import Any
 
 from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.filters import Command
-from aiogram.types import Message, TelegramObject
+from aiogram.types import (
+    CallbackQuery,
+    Message,
+    TelegramObject,
+)
 
 from app.config import Settings
 from app.cookies import CookieStore, CookieValidationError, platform_from_filename
-from app.jobs import DiskSpaceError, JobBusyError, JobManager
+from app.jobs import DiskSpaceError, JobManager, JobQueueFullError, cancel_keyboard
 from app.models import Platform
 from app.security import UnsafeUrlError, extract_first_url, validate_public_url
 
@@ -49,6 +53,8 @@ HELP_TEXT = (
     "File phải theo định dạng Mozilla/Netscape cookies.txt.\n"
     "• /status — xem tiến độ job hiện tại\n"
     "• /cancel — dừng tải và xóa dữ liệu tạm\n"
+    "• /queue — xem các URL đang chạy/chờ\n"
+    "• /clearqueue — xóa các URL đang chờ, không hủy job hiện tại\n"
     "• /cookies — xem cookie nào đã lưu (không hiển thị nội dung)\n"
     "• /deletecookie instagram|facebook|twitter — xóa cookie\n"
     "• /cleanup — dọn các job tạm đã kết thúc/bỏ dở\n\n"
@@ -68,7 +74,7 @@ def retry_policy_text(settings: Settings) -> str:
 
 
 class AccessMiddleware(BaseMiddleware):
-    """Reject every message from users outside the configured allowlist."""
+    """Reject every update from users outside the configured allowlist."""
 
     def __init__(self, allowed_user_ids: frozenset[int]) -> None:
         self.allowed_user_ids = allowed_user_ids
@@ -83,6 +89,8 @@ class AccessMiddleware(BaseMiddleware):
         if user is None or user.id not in self.allowed_user_ids:
             if isinstance(event, Message):
                 await event.answer("⛔ Bot này là bot cá nhân và không phục vụ công khai.")
+            elif isinstance(event, CallbackQuery):
+                await event.answer("⛔ Bạn không có quyền dùng bot này.", show_alert=True)
             return None
         return await handler(event, data)
 
@@ -90,6 +98,7 @@ class AccessMiddleware(BaseMiddleware):
 def build_router(settings: Settings, manager: JobManager, cookie_store: CookieStore) -> Router:
     router = Router(name="gallery-bot")
     router.message.outer_middleware(AccessMiddleware(settings.allowed_user_ids))
+    router.callback_query.outer_middleware(AccessMiddleware(settings.allowed_user_ids))
 
     @router.message(Command("start"))
     async def start_handler(message: Message) -> None:
@@ -108,9 +117,34 @@ def build_router(settings: Settings, manager: JobManager, cookie_store: CookieSt
     async def cancel_handler(message: Message) -> None:
         assert message.from_user is not None
         if await manager.cancel(message.from_user.id):
-            await message.answer("🛑 Đã hủy job và xóa dữ liệu tạm.")
+            await message.answer(
+                "🛑 Đã hủy job hiện tại và xóa dữ liệu tạm. "
+                "URL tiếp theo trong hàng đợi sẽ tự chạy."
+            )
         else:
             await message.answer("ℹ️ Bạn không có job nào đang chạy.")
+
+    @router.message(Command("queue"))
+    async def queue_handler(message: Message) -> None:
+        assert message.from_user is not None
+        await message.answer(await manager.queue_text(message.from_user.id))
+
+    @router.message(Command("clearqueue"))
+    async def clear_queue_handler(message: Message) -> None:
+        assert message.from_user is not None
+        removed = await manager.clear_queue(message.from_user.id)
+        await message.answer(
+            f"🧹 Đã xóa {removed} URL đang chờ. Job hiện tại không bị ảnh hưởng."
+        )
+
+    @router.callback_query(F.data.startswith("cancel_job:"))
+    async def cancel_job_callback(callback: CallbackQuery) -> None:
+        assert callback.from_user is not None
+        job_id = (callback.data or "").partition(":")[2]
+        await callback.answer("Đang xử lý yêu cầu hủy…")
+        outcome = await manager.cancel_job(callback.from_user.id, job_id)
+        if outcome is None and isinstance(callback.message, Message):
+            await callback.message.answer("ℹ️ Job này đã kết thúc hoặc không còn trong hàng đợi.")
 
     @router.message(Command("cookies"))
     async def cookies_handler(message: Message) -> None:
@@ -207,14 +241,31 @@ def build_router(settings: Settings, manager: JobManager, cookie_store: CookieSt
             + retry_policy_text(settings)
         )
         try:
-            await manager.start(
+            runtime = await manager.start(
                 user_id=message.from_user.id,
                 chat_id=message.chat.id,
                 url=url,
                 status_message_id=status.message_id,
+                defer_start=True,
             )
-        except JobBusyError:
-            await status.edit_text("⚠️ Bạn đang có một job. Hãy chờ hoàn tất hoặc dùng /cancel.")
+            markup = cancel_keyboard(runtime.job_id)
+            try:
+                if runtime.task is None:
+                    position = runtime.metadata.get("queued_position", 1)
+                    await status.edit_text(
+                        "📋 Đã thêm URL vào hàng đợi.\n\n"
+                        f"Vị trí chờ hiện tại: {position}\n"
+                        "Dùng /queue để xem hoặc /clearqueue để xóa các URL đang chờ.",
+                        reply_markup=markup,
+                    )
+                else:
+                    await status.edit_reply_markup(reply_markup=markup)
+            finally:
+                runtime.ready_event.set()
+        except JobQueueFullError:
+            await status.edit_text(
+                "⚠️ Hàng đợi của bạn đã đầy. Hãy dùng /queue hoặc /clearqueue trước."
+            )
         except DiskSpaceError:
             await status.edit_text("⚠️ VPS không còn đủ dung lượng trống. Hãy dọn ổ đĩa rồi thử lại.")
 

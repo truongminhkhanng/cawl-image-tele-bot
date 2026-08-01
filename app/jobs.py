@@ -7,22 +7,25 @@ import logging
 import shutil
 import time
 import uuid
+from collections import deque
 from urllib.parse import urlsplit
 
 from aiogram import Bot
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from app.cleanup import directory_usage, remove_job_directory
+from app.cleanup import remove_job_directory
 from app.config import Settings
 from app.cookies import CookieStore, platform_from_hostname
 from app.downloader import DirectMediaDownloader, GalleryDownloader, looks_like_direct_media, terminate_process
 from app.models import DownloadResult, JobRuntime, JobState
+from app.security import UnsafeUrlError, validate_public_url
 from app.sender import TelegramSender
 
 
 LOGGER = logging.getLogger(__name__)
 
 
-class JobBusyError(RuntimeError):
+class JobQueueFullError(RuntimeError):
     pass
 
 
@@ -95,13 +98,23 @@ def no_media_message() -> str:
     )
 
 
+def cancel_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🛑 Hủy", callback_data=f"cancel_job:{job_id}")]
+        ]
+    )
+
+
 class JobManager:
     def __init__(self, bot: Bot, settings: Settings, cookie_store: CookieStore) -> None:
         self.bot = bot
         self.settings = settings
         self.cookie_store = cookie_store
         self._jobs: dict[int, JobRuntime] = {}
+        self._pending: dict[int, deque[JobRuntime]] = {}
         self._lock = asyncio.Lock()
+        self._shutting_down = False
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
         self._gallery = GalleryDownloader(settings)
         self._direct = DirectMediaDownloader(settings)
@@ -113,28 +126,51 @@ class JobManager:
         chat_id: int,
         url: str,
         status_message_id: int,
+        *,
+        defer_start: bool = False,
     ) -> JobRuntime:
         free = await asyncio.to_thread(lambda: shutil.disk_usage(self.settings.data_dir).free)
         if free < self.settings.min_free_disk_bytes:
             raise DiskSpaceError("Insufficient free disk")
         async with self._lock:
             current = self._jobs.get(user_id)
-            if current is not None and current.task is not None and not current.task.done():
-                raise JobBusyError("User already has an active job")
-            job_id = uuid.uuid4().hex
-            job_dir = self.settings.jobs_dir / str(user_id) / job_id
-            runtime = JobRuntime(
-                job_id=job_id,
-                user_id=user_id,
-                chat_id=chat_id,
-                url=url,
-                job_dir=job_dir,
-                status_message_id=status_message_id,
-                max_attempts=self.settings.max_job_retries + 1,
-            )
-            self._jobs[user_id] = runtime
-            runtime.task = asyncio.create_task(self._run(runtime), name=f"job-{job_id}")
-            return runtime
+            if current is not None and (current.task is None or not current.task.done()):
+                pending = self._pending.setdefault(user_id, deque())
+                if len(pending) >= self.settings.max_queued_jobs_per_user:
+                    raise JobQueueFullError("User queue is full")
+                runtime = self._new_runtime(user_id, chat_id, url, status_message_id)
+                runtime.metadata["queued_position"] = len(pending) + 1
+                runtime.metadata["was_queued"] = True
+                pending.append(runtime)
+            else:
+                runtime = self._new_runtime(user_id, chat_id, url, status_message_id)
+                self._jobs[user_id] = runtime
+                runtime.task = asyncio.create_task(
+                    self._run(runtime),
+                    name=f"job-{runtime.job_id}",
+                )
+        if not defer_start:
+            runtime.ready_event.set()
+        return runtime
+
+    def _new_runtime(
+        self,
+        user_id: int,
+        chat_id: int,
+        url: str,
+        status_message_id: int,
+    ) -> JobRuntime:
+        job_id = uuid.uuid4().hex
+        job_dir = self.settings.jobs_dir / str(user_id) / job_id
+        return JobRuntime(
+            job_id=job_id,
+            user_id=user_id,
+            chat_id=chat_id,
+            url=url,
+            job_dir=job_dir,
+            status_message_id=status_message_id,
+            max_attempts=self.settings.max_job_retries + 1,
+        )
 
     async def get(self, user_id: int) -> JobRuntime | None:
         async with self._lock:
@@ -147,29 +183,95 @@ class JobManager:
         runtime = await self.get(user_id)
         if runtime is None:
             return False
+        await self._cancel_runtime(runtime)
+        return True
+
+    async def cancel_job(self, user_id: int, job_id: str) -> str | None:
+        """Cancel one active or queued job selected by its inline button."""
+        active: JobRuntime | None = None
+        queued: JobRuntime | None = None
+        async with self._lock:
+            current = self._jobs.get(user_id)
+            if current is not None and current.job_id == job_id:
+                active = current
+            else:
+                pending = self._pending.get(user_id)
+                if pending is not None:
+                    for index, candidate in enumerate(pending):
+                        if candidate.job_id == job_id:
+                            queued = candidate
+                            del pending[index]
+                            queued.state = JobState.CANCELLED
+                            break
+                    if not pending:
+                        self._pending.pop(user_id, None)
+        if active is not None:
+            await self._cancel_runtime(active)
+            return "active"
+        if queued is not None:
+            await self._edit_status(queued, "🛑 Đã xóa URL này khỏi hàng đợi.")
+            await self._remove_actions(queued)
+            return "queued"
+        return None
+
+    async def _cancel_runtime(self, runtime: JobRuntime) -> None:
         runtime.state = JobState.CANCELLING
         runtime.user_cancelled = True
         runtime.cancel_event.set()
-        assert runtime.task is not None
+        runtime.ready_event.set()
+        if runtime.task is None:
+            return
         try:
             await asyncio.wait_for(asyncio.shield(runtime.task), timeout=10)
         except TimeoutError:
             runtime.task.cancel()
             await asyncio.gather(runtime.task, return_exceptions=True)
-        return True
 
     async def shutdown(self) -> None:
         async with self._lock:
+            self._shutting_down = True
             jobs = [runtime for runtime in self._jobs.values() if runtime.task and not runtime.task.done()]
+            queued = [runtime for values in self._pending.values() for runtime in values]
+            self._pending.clear()
+        for runtime in queued:
+            runtime.state = JobState.CANCELLED
         for runtime in jobs:
             runtime.user_cancelled = True
             runtime.cancel_event.set()
+            runtime.ready_event.set()
         tasks = [runtime.task for runtime in jobs if runtime.task is not None]
         if tasks:
             done, pending = await asyncio.wait(tasks, timeout=10)
             for task in pending:
                 task.cancel()
             await asyncio.gather(*done, *pending, return_exceptions=True)
+
+    async def queue_text(self, user_id: int) -> str:
+        async with self._lock:
+            active = self._jobs.get(user_id)
+            pending = list(self._pending.get(user_id, ()))
+        lines = ["📋 Hàng đợi của bạn", ""]
+        if active is not None and active.task is not None and not active.task.done():
+            host = urlsplit(active.url).hostname or "website"
+            lines.append(f"▶️ Đang chạy: {host}")
+        if pending:
+            for position, runtime in enumerate(pending, start=1):
+                host = urlsplit(runtime.url).hostname or "website"
+                lines.append(f"{position}. {host}")
+        if len(lines) == 2:
+            return "ℹ️ Hàng đợi của bạn đang trống."
+        lines.extend(("", f"Đang chờ: {len(pending)}/{self.settings.max_queued_jobs_per_user}"))
+        return "\n".join(lines)
+
+    async def clear_queue(self, user_id: int) -> int:
+        async with self._lock:
+            queued = list(self._pending.pop(user_id, ()))
+            for runtime in queued:
+                runtime.state = JobState.CANCELLED
+        for runtime in queued:
+            await self._edit_status(runtime, "🛑 Đã xóa URL này khỏi hàng đợi.")
+            await self._remove_actions(runtime)
+        return len(queued)
 
     async def cleanup_user(self, user_id: int) -> int:
         runtime = await self.get(user_id)
@@ -191,7 +293,6 @@ class JobManager:
         runtime = await self.get(user_id)
         if runtime is None:
             return "ℹ️ Bạn không có job nào đang chạy."
-        _, size = await asyncio.to_thread(directory_usage, runtime.job_dir)
         waiting = runtime.queue.qsize() if runtime.queue is not None else 0
         if runtime.state == JobState.QUEUED:
             state = "đang chờ tới lượt"
@@ -218,7 +319,7 @@ class JobManager:
             f"Đang chờ gửi: {waiting}\n"
             f"Lỗi: {runtime.stats.failed}\n"
             f"Đã tránh gửi trùng: {runtime.stats.duplicate_skipped}\n"
-            f"Dung lượng tạm: {human_size(size)}"
+            f"Dung lượng tạm: {human_size(runtime.stats.temporary_bytes)}"
         )
 
     async def _run(self, runtime: JobRuntime) -> None:
@@ -227,9 +328,16 @@ class JobManager:
         result = DownloadResult(1, "Job chưa chạy")
         fatal_error: str | None = None
         try:
+            await runtime.ready_event.wait()
             if runtime.cancel_event.is_set() and runtime.user_cancelled:
                 runtime.state = JobState.CANCELLED
                 return
+            if runtime.metadata.pop("was_queued", False):
+                runtime.metadata.pop("queued_position", None)
+                await self._edit_status(
+                    runtime,
+                    "▶️ URL đã đến lượt xử lý. Bot đang bắt đầu tải media.",
+                )
             runtime.job_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
             runtime.job_dir.parent.chmod(0o700)
             runtime.queue = asyncio.Queue(maxsize=self.settings.max_queue_size)
@@ -328,9 +436,22 @@ class JobManager:
             try:
                 await self._publish_final(runtime, result, fatal_error, cleanup_ok)
             finally:
-                async with self._lock:
-                    if self._jobs.get(runtime.user_id) is runtime:
-                        self._jobs.pop(runtime.user_id, None)
+                try:
+                    await self._remove_actions(runtime)
+                finally:
+                    async with self._lock:
+                        if self._jobs.get(runtime.user_id) is runtime:
+                            self._jobs.pop(runtime.user_id, None)
+                            pending = self._pending.get(runtime.user_id)
+                            if pending and not self._shutting_down:
+                                next_runtime = pending.popleft()
+                                if not pending:
+                                    self._pending.pop(runtime.user_id, None)
+                                self._jobs[runtime.user_id] = next_runtime
+                                next_runtime.task = asyncio.create_task(
+                                    self._run(next_runtime),
+                                    name=f"job-{next_runtime.job_id}",
+                                )
 
     async def _execute_attempt(self, runtime: JobRuntime) -> DownloadResult:
         """Run one full gallery/direct attempt with the newest user cookie."""
@@ -339,6 +460,12 @@ class JobManager:
             return DownloadResult(1, "cancelled")
         try:
             runtime.state = JobState.RUNNING
+            try:
+                await asyncio.wait_for(validate_public_url(runtime.url), timeout=15)
+            except (UnsafeUrlError, TimeoutError) as exc:
+                LOGGER.warning("URL job không còn vượt qua kiểm tra an toàn: %s", exc)
+                message = "URL không còn vượt qua kiểm tra mạng an toàn."
+                return DownloadResult(1, message, message)
             platform = platform_from_hostname(urlsplit(runtime.url).hostname)
             cookie_path = self.cookie_store.existing_path(runtime.user_id, platform)
             downloaded_before = runtime.stats.downloaded
@@ -421,6 +548,7 @@ class JobManager:
                     return False
                 runtime.job_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
                 runtime.job_dir.parent.chmod(0o700)
+                runtime.stats.temporary_bytes = 0
                 return True
             except Exception:
                 if attempt == 2:
@@ -525,9 +653,23 @@ class JobManager:
                 text=text,
                 chat_id=runtime.chat_id,
                 message_id=runtime.status_message_id,
+                reply_markup=cancel_keyboard(runtime.job_id),
                 request_timeout=15,
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             LOGGER.debug("Không thể cập nhật trạng thái job: %s", exc)
+
+    async def _remove_actions(self, runtime: JobRuntime) -> None:
+        try:
+            await self.bot.edit_message_reply_markup(
+                chat_id=runtime.chat_id,
+                message_id=runtime.status_message_id,
+                reply_markup=None,
+                request_timeout=15,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.debug("Không thể xóa nút thao tác job: %s", exc)

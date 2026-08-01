@@ -46,6 +46,8 @@ async def run() -> None:
             BotCommand(command="help", description="Xem hướng dẫn"),
             BotCommand(command="status", description="Xem tiến độ"),
             BotCommand(command="cancel", description="Hủy job hiện tại"),
+            BotCommand(command="queue", description="Xem hàng đợi URL"),
+            BotCommand(command="clearqueue", description="Xóa URL đang chờ"),
             BotCommand(command="cookies", description="Xem cookie đã lưu"),
             BotCommand(command="deletecookie", description="Xóa cookie nền tảng"),
             BotCommand(command="cleanup", description="Dọn dữ liệu tạm"),
